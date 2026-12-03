@@ -332,7 +332,7 @@ jobs:
       - id: ecr
         uses: aws-actions/amazon-ecr-login@v2
       - name: Generate runtime SBOM
-        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0.24.0
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           image: ${{ needs.candidate-images.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ needs.candidate-images.outputs.tree_tag }}
           format: cyclonedx-json
@@ -380,7 +380,7 @@ jobs:
           set: |
             *.cache-from=type=gha,scope=runtime
       - name: Generate runtime SBOM
-        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0.24.0
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           image: discord-ai-agent:ci-runtime
           format: cyclonedx-json

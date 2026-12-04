@@ -43,8 +43,8 @@ workflow.
    `discord-agent-nanocodex-runtime` process per worker (`src/agent/nanocodeHost.ts`)
    and speaks a JSON-lines protocol over stdio
    (`native/nanocodex-runtime/src/protocol.rs`). Sessions are durable in the
-   Postgres schema `nanocode` through nanocode's `SqlStore` on tokio-postgres
-   (`native/nanocodex-runtime/src/store.rs`); a retried job with the same request ID recovers or replays
+   Postgres schema `nanocode` through nanocode's `SqlStore` on its own Postgres
+   client (`nanocode-store-sql`); a retried job with the same request ID recovers or replays
    the recorded turn instead of calling the model again.
 5. **Tools.** Each tool call crosses back to Node, where
    `src/agent/toolDispatcher.ts` revalidates and gates it and dispatches to
@@ -132,8 +132,10 @@ predicate.
 - Keep `native/nanocodex-runtime` dependencies in sync with nanocode: the same
   nanocode rev for every git dependency and `[patch.crates-io]` entry, the same
   versions as nanocode's workspace, and a lockfile seeded from nanocode's. Bump
-  the rev in its own commit, and read nanocode's `DECISIONS.md` diff between
-  the old and new revs before bumping.
+  the rev in its own commit, and read the diff of nanocode's `AGENTS.md` and
+  `docs/CONCURRENCY.md` between the old and new revs before bumping. The host
+  follows nanocode's concurrency rules: no lock held across an `.await`, and
+  state owned by one task rather than locked.
 
 ## Evals
 

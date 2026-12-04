@@ -36,7 +36,7 @@ Turns, tool calls, and steering are multiplexed by request, session, and call ID
 
 The host receives only `PATH`, `HOME`, `OPENROUTER_API_KEY`, `DATABASE_URL`, and optionally `RUST_LOG`, `NANOCODE_STORE`, and `NANOCODE_API_BASE_URL` (`src/config/nanocodeHostEnvironment.ts`). The last two exist for tests and local runs: `NANOCODE_STORE=memory` keeps sessions in process, and `NANOCODE_API_BASE_URL` points the gateway at a fake Responses server.
 
-With `DATABASE_URL` set, sessions persist through nanocode's `SqlStore`, hosted on tokio-postgres in a separate `nanocode` schema (`native/nanocodex-runtime/src/store.rs`) so nanocode's unprefixed tables never meet the application's. The host creates or upgrades its tables at startup. If Postgres is unreachable at startup, the host keeps sessions in memory and the worker logs a warning; chat keeps working without cross-restart continuity.
+With `DATABASE_URL` set, sessions persist through nanocode's `SqlStore` on nanocode's own Postgres client (`nanocode-store-sql`), in a separate `nanocode` schema (`durable_store` in `native/nanocodex-runtime/src/main.rs`) so nanocode's unprefixed tables never meet the application's. The host creates or upgrades its tables at startup. If Postgres is unreachable at startup, the host keeps sessions in memory and the worker logs a warning; chat keeps working without cross-restart continuity.
 
 A turn's request ID is the Discord message ID. A retried job with the same ID recovers the in-flight turn or returns its recorded result instead of calling the model again.
 

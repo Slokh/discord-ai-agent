@@ -68,7 +68,7 @@ The data lifecycle is the first place to fix missing or stale Discord knowledge.
 | State | Canonical owner |
 | --- | --- |
 | Executions, runtime sessions, transcript, events, artifacts | `src/db/agentRuntimeRepository.ts`, `agentRuntimeArtifactRepository.ts` |
-| nanocode model sessions | nanocode's `SqlStore` in schema `nanocode` (`native/nanocodex-runtime/src/store.rs`); requester mapping in `nanocodeSessionRepository.ts` |
+| nanocode model sessions | nanocode's `SqlStore` on `nanocode-store-sql`, in schema `nanocode` (`durable_store` in `native/nanocodex-runtime/src/main.rs`); requester mapping in `nanocodeSessionRepository.ts` |
 | Discord archive, attachments, aliases, exclusions, crawl cursors | `discordArchiveRepository.ts` and focused repositories under `src/db/` |
 | Retrieval and aggregates | `retrievalRepository.ts`, `retrievalAttachmentRepository.ts`, `retrievalStatsRepository.ts` |
 | Conversation continuity | `conversationMemoryRepository.ts`, `conversationCompaction.ts` |

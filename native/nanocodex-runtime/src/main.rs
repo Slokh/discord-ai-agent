@@ -5,15 +5,21 @@
 //! are durable in Postgres (`DATABASE_URL`, schema `nanocode`): a turn's
 //! request ID is the Discord message ID, so a retried job recovers the turn or
 //! returns its recorded result instead of running it twice.
+//!
+//! The host runs on nanocode's own executor and follows its concurrency
+//! model: every live session is owned by one task that runs the session's
+//! turns in order, and the serve loop alone owns the table of those tasks, so
+//! nothing locks a session. Standard input and output each get a dedicated
+//! thread, so blocking pipe I/O never stalls the executor.
 
 mod bridge;
 mod protocol;
-mod store;
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex as StdMutex},
-    time::{Duration, Instant},
+    io::{BufRead, Write},
+    sync::{Arc, Mutex, mpsc},
+    time::Duration,
 };
 
 use nanocode::{
@@ -24,12 +30,11 @@ use nanocode::{
     durability::{MemoryStore, SessionStore, SqlStore},
     oai::transport::ResponsesTransport,
 };
+use nanocode_executor::JoinHandle;
+use nanocode_store_sql::{PgConnection, PgOptions, PgPool, PgSql};
+use nanocode_sync::{StreamExt, unbounded};
 use serde_json::Value;
 use thiserror::Error;
-use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    sync::{Mutex, mpsc},
-};
 
 use crate::{
     bridge::{Bridge, ProtocolTool},
@@ -37,13 +42,14 @@ use crate::{
         CancelRequest, Configure, Inbound, Outbound, PROTOCOL_VERSION, PromptPayload, SteerRequest,
         ToolResultMessage, TurnRequest, encode,
     },
-    store::PostgresHost,
 };
 
 /// Live sessions idle longer than this are closed; their state stays in the
 /// store and the next turn reopens them.
 const IDLE_SESSION: Duration = Duration::from_secs(15 * 60);
 const STORE_CONNECTIONS: usize = 4;
+/// nanocode's tables live in their own schema, apart from the application's.
+const STORE_SCHEMA: &str = "nanocode";
 
 #[derive(Debug, Error)]
 enum HostError {
@@ -76,44 +82,66 @@ struct LiveSession {
     events: AgentEvents,
 }
 
-#[derive(Default)]
-struct SessionSlot {
-    live: Mutex<Option<LiveSession>>,
-    last_used: StdMutex<Option<Instant>>,
-}
-
 struct Host {
     runtime: Nanocode,
     store: Option<SessionStore>,
     bridge: Arc<Bridge>,
-    outbound: mpsc::UnboundedSender<Value>,
-    sessions: StdMutex<HashMap<String, Arc<SessionSlot>>>,
-    turns: StdMutex<HashMap<String, TurnControl>>,
+    outbound: mpsc::Sender<Value>,
+    /// Running turns, for steering and cancellation.
+    turns: Mutex<HashMap<String, TurnControl>>,
 }
 
-#[tokio::main]
-async fn main() {
-    let (outbound, receiver) = mpsc::unbounded_channel();
-    let writer = tokio::spawn(write_outbound(receiver));
-    let result = serve(outbound.clone()).await;
-    if let Err(error) = &result {
-        let _ = outbound.send(
-            encode(&Outbound::Failed {
-                protocol_version: PROTOCOL_VERSION,
-                request_id: None,
-                error: &error.to_string(),
-            })
-            .unwrap_or(Value::Null),
-        );
+/// The serve loop's table of session owner tasks.
+#[derive(Default)]
+struct Sessions {
+    owners: HashMap<String, SessionOwner>,
+    next_owner: u64,
+}
+
+struct SessionOwner {
+    id: u64,
+    turns: unbounded::Sender<TurnRequest>,
+    /// Turns handed to the owner, so a retirement that crossed a new turn in
+    /// flight is refused.
+    sent: u64,
+    task: JoinHandle<()>,
+}
+
+/// An idle owner asking the serve loop to drop it. It has already closed its
+/// agent; the serve loop accepts only if no turn was handed to it since.
+struct Retire {
+    session_id: String,
+    owner: u64,
+    received: u64,
+}
+
+fn main() {
+    let (outbound, receiver) = mpsc::channel();
+    let writer = std::thread::spawn(move || write_outbound(&receiver));
+    let result = nanocode_executor::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(HostError::Io)
+        .and_then(|runtime| runtime.block_on(serve(outbound.clone())));
+    if let Err(error) = &result
+        && let Ok(message) = encode(&Outbound::Failed {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: None,
+            error: &error.to_string(),
+        })
+    {
+        let _ = outbound.send(message);
     }
-    drop(outbound);
-    let _ = writer.await;
+    // Tools still hold senders, so the writer stops at this marker rather
+    // than at the channel's close.
+    let _ = outbound.send(Value::Null);
+    let _ = writer.join();
     if result.is_err() {
         std::process::exit(1);
     }
 }
 
-async fn serve(outbound: mpsc::UnboundedSender<Value>) -> Result<(), HostError> {
+async fn serve(outbound: mpsc::Sender<Value>) -> Result<(), HostError> {
     send(
         &outbound,
         &Outbound::Ready {
@@ -122,8 +150,19 @@ async fn serve(outbound: mpsc::UnboundedSender<Value>) -> Result<(), HostError> 
     )?;
     let bridge = Arc::new(Bridge::default());
     let mut host: Option<Arc<Host>> = None;
-    let mut lines = BufReader::new(tokio::io::stdin()).lines();
-    while let Some(line) = lines.next_line().await? {
+    let mut sessions = Sessions::default();
+    let (retire, mut retiring) = unbounded::channel::<Retire>();
+    let mut lines = read_inbound();
+    loop {
+        let line = nanocode_sync::select! {
+            line = lines.next() => { line },
+            Some(request) = retiring.next() => {
+                sessions.retire(&request);
+                continue;
+            },
+        };
+        let Some(line) = line else { break };
+        let line = line?;
         if line.trim().is_empty() {
             continue;
         }
@@ -160,23 +199,19 @@ async fn serve(outbound: mpsc::UnboundedSender<Value>) -> Result<(), HostError> 
                         durable: built.store.is_some(),
                     },
                 )?;
-                tokio::spawn(sweep_idle_sessions(Arc::downgrade(&built)));
                 host = Some(built);
             }
             Inbound::ToolResult(result) => {
                 bridge.resolve(*result);
             }
             Inbound::Turn(turn) => match &host {
-                Some(host) => {
-                    let host = Arc::clone(host);
-                    tokio::spawn(async move { host.run_turn(*turn).await });
-                }
+                Some(host) => sessions.dispatch(host, &retire, *turn),
                 None => fail_request(&outbound, &turn.request_id, &HostError::NotConfigured)?,
             },
             Inbound::Steer(steer) => match &host {
                 Some(host) => {
                     let host = Arc::clone(host);
-                    tokio::spawn(async move { host.steer(steer).await });
+                    nanocode_executor::spawn(async move { host.steer(steer).await });
                 }
                 None => fail_request(&outbound, &steer.request_id, &HostError::NotConfigured)?,
             },
@@ -195,9 +230,14 @@ async fn serve(outbound: mpsc::UnboundedSender<Value>) -> Result<(), HostError> 
             }
         }
     }
-    // The worker closed stdin: finish cleanly.
+    // The worker closed stdin: let every owner finish its queued turns and
+    // close its agent, then stop the runtime.
+    for (_, owner) in sessions.owners.drain() {
+        drop(owner.turns);
+        let _ = owner.task.await;
+    }
     if let Some(host) = host {
-        host.shutdown().await;
+        let _ = host.runtime.shutdown().await;
     }
     Ok(())
 }
@@ -205,7 +245,7 @@ async fn serve(outbound: mpsc::UnboundedSender<Value>) -> Result<(), HostError> 
 async fn configure_host(
     configure: Configure,
     bridge: &Arc<Bridge>,
-    outbound: &mpsc::UnboundedSender<Value>,
+    outbound: &mpsc::Sender<Value>,
 ) -> Result<Host, HostError> {
     let api_key = std::env::var("OPENROUTER_API_KEY")
         .ok()
@@ -255,7 +295,6 @@ async fn configure_host(
     let builder = Nanocode::builder()
         .openai(openai)
         .tools(tools)
-        .without_subagents()
         .without_cua()
         .runner_management(false);
     let runtime = match &store {
@@ -270,8 +309,7 @@ async fn configure_host(
         store,
         bridge: Arc::clone(bridge),
         outbound: outbound.clone(),
-        sessions: StdMutex::new(HashMap::new()),
-        turns: StdMutex::new(HashMap::new()),
+        turns: Mutex::new(HashMap::new()),
     })
 }
 
@@ -287,11 +325,20 @@ async fn durable_store() -> Result<Option<SessionStore>, HostError> {
     else {
         return Ok(None);
     };
-    let host = PostgresHost::connect(&url, STORE_CONNECTIONS)
+    let store_error = |error: nanocode_store_sql::PgError| HostError::Store(error.to_string());
+    let mut options = PgOptions::parse(&url).map_err(store_error)?;
+    options
+        .settings
+        .push(("search_path".to_owned(), STORE_SCHEMA.to_owned()));
+    PgConnection::connect(&options)
         .await
-        .map_err(|error| HostError::Store(error.to_string()))?;
+        .map_err(store_error)?
+        .simple(&format!("CREATE SCHEMA IF NOT EXISTS {STORE_SCHEMA}"))
+        .await
+        .map_err(store_error)?;
+    let pool = PgPool::new(options, STORE_CONNECTIONS);
     // Creates or upgrades nanocode's tables before the first session opens.
-    let mut store = SqlStore::new(host);
+    let mut store = SqlStore::new(PgSql::reading(pool.clone(), pool));
     store
         .migrate()
         .await
@@ -301,11 +348,113 @@ async fn durable_store() -> Result<Option<SessionStore>, HostError> {
         .map_err(|error| HostError::Store(error.to_string()))
 }
 
+impl Sessions {
+    /// Hands a turn to its session's owner, starting one if the session has
+    /// none (or its owner is gone).
+    fn dispatch(
+        &mut self,
+        host: &Arc<Host>,
+        retire: &unbounded::Sender<Retire>,
+        turn: TurnRequest,
+    ) {
+        let turn = match self.owners.get_mut(&turn.session_id) {
+            Some(owner) => match owner.turns.send(turn) {
+                Ok(()) => {
+                    owner.sent += 1;
+                    return;
+                }
+                Err(turn) => turn,
+            },
+            None => turn,
+        };
+        let (turns, queue) = unbounded::channel();
+        let session_id = turn.session_id.clone();
+        let _ = turns.send(turn);
+        self.next_owner += 1;
+        let id = self.next_owner;
+        let task = nanocode_executor::spawn(own_session(
+            Arc::clone(host),
+            session_id.clone(),
+            id,
+            queue,
+            retire.clone(),
+        ));
+        self.owners.insert(
+            session_id,
+            SessionOwner {
+                id,
+                turns,
+                sent: 1,
+                task,
+            },
+        );
+    }
+
+    /// Drops an idle owner, unless a turn reached it after it asked.
+    fn retire(&mut self, request: &Retire) {
+        let current = self
+            .owners
+            .get(&request.session_id)
+            .is_some_and(|owner| owner.id == request.owner && owner.sent == request.received);
+        if current {
+            // Dropping the sender ends the owner's queue, and with it the task.
+            self.owners.remove(&request.session_id);
+        }
+    }
+}
+
+/// Owns one session: runs its turns in order and keeps its agent live between
+/// them. A durable session idle for `IDLE_SESSION` closes its agent (its state
+/// stays in the store) and asks to retire; in-memory sessions stay, since
+/// closing them would lose their history.
+async fn own_session(
+    host: Arc<Host>,
+    session_id: String,
+    owner: u64,
+    mut queue: unbounded::Receiver<TurnRequest>,
+    retire: unbounded::Sender<Retire>,
+) {
+    let mut live: Option<LiveSession> = None;
+    let mut received = 0;
+    loop {
+        let next = if host.store.is_some() {
+            nanocode_executor::timeout(IDLE_SESSION, queue.next()).await
+        } else {
+            Ok(queue.next().await)
+        };
+        match next {
+            Ok(Some(turn)) => {
+                received += 1;
+                host.run_turn(&mut live, turn).await;
+            }
+            Ok(None) => break,
+            Err(_idle) => {
+                if let Some(session) = live.take() {
+                    close(session).await;
+                }
+                let _ = retire.send(Retire {
+                    session_id: session_id.clone(),
+                    owner,
+                    received,
+                });
+            }
+        }
+    }
+    if let Some(session) = live.take() {
+        close(session).await;
+    }
+}
+
+async fn close(session: LiveSession) {
+    let _ = session.agent.flush().await;
+    let _ = session.agent.shutdown().await;
+}
+
 impl Host {
-    async fn run_turn(self: Arc<Self>, request: TurnRequest) {
+    async fn run_turn(&self, live: &mut Option<LiveSession>, request: TurnRequest) {
         let request_id = request.request_id.clone();
         let session_id = request.session_id.clone();
-        let outcome = self.drive_turn(request).await;
+        let outcome = self.drive_turn(live, request).await;
         self.bridge.end(&session_id);
         self.turns.lock().expect("turns lock").remove(&request_id);
         match outcome {
@@ -323,15 +472,16 @@ impl Host {
                 );
             }
             Err(error) => {
-                // A failed turn may leave the live agent in an unknown state;
-                // the next turn reopens it from the store.
-                self.forget(&session_id).await;
                 let _ = fail_request(&self.outbound, &request_id, &error);
             }
         }
     }
 
-    async fn drive_turn(&self, request: TurnRequest) -> Result<(String, Value, bool), HostError> {
+    async fn drive_turn(
+        &self,
+        live: &mut Option<LiveSession>,
+        request: TurnRequest,
+    ) -> Result<(String, Value, bool), HostError> {
         let model = request
             .model
             .trim()
@@ -342,25 +492,40 @@ impl Host {
             .thinking
             .parse::<Thinking>()
             .map_err(|error| HostError::Thinking(error.to_string()))?;
-        let slot = self.slot(&request.session_id);
-        let mut live = slot.live.lock().await;
-        let resumed = match live.as_ref() {
-            Some(_) => true,
+        let (mut session, resumed) = match live.take() {
+            Some(session) => (session, true),
             None => {
-                let (session, existed) = self
-                    .open_or_create(&request.session_id, model, thinking, &request.instructions)
-                    .await?;
-                *live = Some(session);
-                existed
+                self.open_or_create(&request.session_id, model, thinking, &request.instructions)
+                    .await?
             }
         };
+        let outcome = self
+            .prompt_live(&mut session, request, thinking, resumed)
+            .await;
+        if outcome.is_ok() {
+            *live = Some(session);
+        } else {
+            // A failed turn may leave the live agent in an unknown state; the
+            // next turn reopens it from the store.
+            let _ = session.agent.shutdown().await;
+        }
+        outcome
+    }
+
+    async fn prompt_live(
+        &self,
+        live: &mut LiveSession,
+        request: TurnRequest,
+        thinking: Thinking,
+        resumed: bool,
+    ) -> Result<(String, Value, bool), HostError> {
         let mut payload = request.prompt;
         if !resumed
             && let Some(bootstrap) = request.bootstrap.filter(|text| !text.trim().is_empty())
         {
             payload.text = format!("{bootstrap}\n\n{}", payload.text);
         }
-        let LiveSession { agent, events } = live.as_mut().expect("session is live");
+        let LiveSession { agent, events } = live;
         while events.try_recv().is_some() {}
         agent.set_thinking(thinking).await.map_err(nanocode_error)?;
 
@@ -375,17 +540,15 @@ impl Host {
             .insert(request.request_id.clone(), turn.control());
         let mut result = std::pin::pin!(turn.result());
         let result = loop {
-            tokio::select! {
-                biased;
-                Some(event) = events.recv() => self.forward(&request.request_id, &event),
-                result = &mut result => break result,
+            nanocode_sync::select! {
+                Some(event) = events.recv() => { self.forward(&request.request_id, &event) },
+                result = &mut result => { break result },
             }
         };
         while let Some(event) = events.try_recv() {
             self.forward(&request.request_id, &event);
         }
         let result = result.map_err(nanocode_error)?;
-        *slot.last_used.lock().expect("slot lock") = Some(Instant::now());
         let usage = match result.usage() {
             Some(usage) => serde_json::to_value(usage)?,
             None => Value::Object(serde_json::Map::new()),
@@ -475,86 +638,6 @@ impl Host {
             },
         );
     }
-
-    fn slot(&self, session_id: &str) -> Arc<SessionSlot> {
-        Arc::clone(
-            self.sessions
-                .lock()
-                .expect("sessions lock")
-                .entry(session_id.to_owned())
-                .or_default(),
-        )
-    }
-
-    async fn forget(&self, session_id: &str) {
-        let slot = self
-            .sessions
-            .lock()
-            .expect("sessions lock")
-            .remove(session_id);
-        if let Some(slot) = slot
-            && let Some(session) = slot.live.lock().await.take()
-        {
-            let _ = session.agent.shutdown().await;
-        }
-    }
-
-    async fn shutdown(&self) {
-        let slots: Vec<_> = self
-            .sessions
-            .lock()
-            .expect("sessions lock")
-            .drain()
-            .collect();
-        for (_, slot) in slots {
-            if let Some(session) = slot.live.lock().await.take() {
-                let _ = session.agent.flush().await;
-                let _ = session.agent.shutdown().await;
-            }
-        }
-        let _ = self.runtime.shutdown().await;
-    }
-}
-
-/// Closes live sessions that have been idle for a while. Only durable
-/// sessions are evicted; in-memory sessions would lose their history.
-async fn sweep_idle_sessions(host: std::sync::Weak<Host>) {
-    let mut ticks = tokio::time::interval(Duration::from_secs(60));
-    loop {
-        ticks.tick().await;
-        let Some(host) = host.upgrade() else { return };
-        if host.store.is_none() {
-            continue;
-        }
-        let idle: Vec<(String, Arc<SessionSlot>)> = host
-            .sessions
-            .lock()
-            .expect("sessions lock")
-            .iter()
-            .filter(|(_, slot)| {
-                slot.last_used
-                    .lock()
-                    .expect("slot lock")
-                    .is_some_and(|used| used.elapsed() > IDLE_SESSION)
-            })
-            .map(|(id, slot)| (id.clone(), Arc::clone(slot)))
-            .collect();
-        for (session_id, slot) in idle {
-            // A session with a running turn holds its lock; skip it.
-            let Ok(mut live) = slot.live.try_lock() else {
-                continue;
-            };
-            if let Some(session) = live.take() {
-                let _ = session.agent.flush().await;
-                let _ = session.agent.shutdown().await;
-            }
-            drop(live);
-            host.sessions
-                .lock()
-                .expect("sessions lock")
-                .remove(&session_id);
-        }
-    }
 }
 
 /// Turns a tool result that failed to parse into a failed result for the same
@@ -591,13 +674,13 @@ fn prompt(payload: PromptPayload) -> Prompt {
     Prompt::content(content)
 }
 
-fn send(outbound: &mpsc::UnboundedSender<Value>, message: &Outbound<'_>) -> Result<(), HostError> {
+fn send(outbound: &mpsc::Sender<Value>, message: &Outbound<'_>) -> Result<(), HostError> {
     let _ = outbound.send(encode(message)?);
     Ok(())
 }
 
 fn fail_request(
-    outbound: &mpsc::UnboundedSender<Value>,
+    outbound: &mpsc::Sender<Value>,
     request_id: &str,
     error: &HostError,
 ) -> Result<(), HostError> {
@@ -611,13 +694,32 @@ fn fail_request(
     )
 }
 
-async fn write_outbound(mut receiver: mpsc::UnboundedReceiver<Value>) -> std::io::Result<()> {
-    let mut stdout = tokio::io::stdout();
-    while let Some(message) = receiver.recv().await {
+/// Reads inbound lines on their own thread, so a blocking read never holds an
+/// executor worker.
+fn read_inbound() -> unbounded::Receiver<std::io::Result<String>> {
+    let (sender, receiver) = unbounded::channel();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines() {
+            let failed = line.is_err();
+            if sender.send(line).is_err() || failed {
+                return;
+            }
+        }
+    });
+    receiver
+}
+
+/// Writes outbound messages in order until the shutdown marker (`null`).
+fn write_outbound(receiver: &mpsc::Receiver<Value>) -> std::io::Result<()> {
+    let mut stdout = std::io::stdout().lock();
+    while let Ok(message) = receiver.recv() {
+        if message.is_null() {
+            break;
+        }
         let mut encoded = serde_json::to_vec(&message)?;
         encoded.push(b'\n');
-        stdout.write_all(&encoded).await?;
-        stdout.flush().await?;
+        stdout.write_all(&encoded)?;
+        stdout.flush()?;
     }
     Ok(())
 }
@@ -625,6 +727,44 @@ async fn write_outbound(mut receiver: mpsc::UnboundedReceiver<Value>) -> std::io
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_idle_owner_retires_only_if_no_turn_crossed_its_request() {
+        let runtime = nanocode_executor::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let (turns, _queue) = unbounded::channel();
+            let mut sessions = Sessions::default();
+            sessions.owners.insert(
+                "s".to_owned(),
+                SessionOwner {
+                    id: 7,
+                    turns,
+                    sent: 2,
+                    task: nanocode_executor::spawn(async {}),
+                },
+            );
+            let retire = |owner, received| Retire {
+                session_id: "s".to_owned(),
+                owner,
+                received,
+            };
+            sessions.retire(&retire(7, 1));
+            assert!(
+                sessions.owners.contains_key("s"),
+                "a turn is still in flight"
+            );
+            sessions.retire(&retire(6, 2));
+            assert!(
+                sessions.owners.contains_key("s"),
+                "an older owner's request"
+            );
+            sessions.retire(&retire(7, 2));
+            assert!(!sessions.owners.contains_key("s"));
+        });
+    }
 
     #[test]
     fn an_unreadable_tool_result_still_fails_its_call() {

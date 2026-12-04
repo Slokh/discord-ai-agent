@@ -63,11 +63,16 @@ Changing instructions, a tool description or schema, or the chat model changes t
 
 ## The native runtime
 
-`native/nanocodex-runtime/` builds exactly what nanocode builds. Its `Cargo.toml` pins `nanocode` and `nanocode-backend-codex` to one nanocode rev, uses the same version requirements as nanocode's workspace, and mirrors nanocode's `[patch.crates-io]` entries at that rev; `Cargo.lock` is seeded from nanocode's lockfile. To move to a newer nanocode:
+`native/nanocodex-runtime/` builds exactly what nanocode builds. Its `Cargo.toml` pins `nanocode`, `nanocode-executor`, `nanocode-sync` and `nanocode-store-sql` to one nanocode rev, uses the same version requirements as nanocode's workspace, and mirrors the nanocode `[patch.crates-io]` entries that apply to its dependency graph at that rev (Cargo warns about any that go unused); `Cargo.lock` is seeded from nanocode's lockfile. To move to a newer nanocode:
 
-1. Read nanocode's `DECISIONS.md` diff between the current and target revs.
+1. Read the diff of nanocode's `AGENTS.md` and `docs/CONCURRENCY.md` between the current and target revs.
 2. Update the rev everywhere in `Cargo.toml`, match any changed version requirements, and reseed `Cargo.lock` from nanocode's lockfile at the target rev.
 3. Commit the bump on its own.
+4. Test the upgrade: run `npx vitest run tests/native` with
+   `NANOCODE_TEST_DATABASE_URL` pointing at a database the previous host wrote,
+   so the new host's `migrate` runs over real tables. A host older than the
+   stored format refuses the store and keeps sessions in memory, so a rollback
+   past a format change loses session continuity until the next roll forward.
 
 Check it with:
 

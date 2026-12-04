@@ -4,16 +4,17 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    future::Future,
+    pin::Pin,
+    sync::{Arc, Mutex, mpsc},
 };
 
-use async_trait::async_trait;
 use nanocode::{
     Tool,
     tool_contract::{ToolContext, ToolDefinition, ToolInput, ToolOutput, ToolResult},
 };
+use nanocode_sync::oneshot;
 use serde_json::Value;
-use tokio::sync::{mpsc, oneshot};
 
 use crate::protocol::{Outbound, PROTOCOL_VERSION, ToolResultMessage, encode};
 
@@ -77,19 +78,33 @@ fn pending_key(session_id: &str, call_id: &str) -> String {
 pub struct ProtocolTool {
     pub definition: ToolDefinition,
     pub bridge: Arc<Bridge>,
-    pub outbound: mpsc::UnboundedSender<Value>,
+    pub outbound: mpsc::Sender<Value>,
 }
 
-#[async_trait]
 impl Tool for ProtocolTool {
     fn definition(&self) -> ToolDefinition {
         self.definition.clone()
     }
 
-    async fn execute(&self, input: ToolInput, context: ToolContext<'_>) -> ToolResult {
+    fn execute<'tool, 'context, 'call>(
+        &'tool self,
+        input: ToolInput,
+        context: ToolContext<'context>,
+    ) -> Pin<Box<dyn Future<Output = ToolResult> + Send + 'call>>
+    where
+        'tool: 'call,
+        'context: 'call,
+        Self: 'call,
+    {
+        Box::pin(self.call(input, context))
+    }
+}
+
+impl ProtocolTool {
+    async fn call(&self, input: ToolInput, context: ToolContext<'_>) -> ToolResult {
         let arguments = match input {
-            ToolInput::Function(raw) => serde_json::from_str(raw.get())?,
             ToolInput::Freeform(text) => Value::String(text),
+            function => function.decode_json::<Value>()?,
         };
         let session_id = context.session_id().to_owned();
         let call_id = context.call_id().to_owned();
@@ -150,8 +165,8 @@ mod tests {
         .expect("result parses")
     }
 
-    #[tokio::test]
-    async fn routes_results_to_the_waiting_call_only() {
+    #[test]
+    fn routes_results_to_the_waiting_call_only() {
         let bridge = Bridge::default();
         bridge.begin("s1", "r1");
         let first = bridge.wait_for("s1", "c1");
@@ -161,9 +176,9 @@ mod tests {
             !bridge.resolve(result("s1", "c2")),
             "a duplicate result has no waiter"
         );
-        assert_eq!(second.await.expect("resolved").call_id, "c2");
+        assert_eq!(second.blocking_recv().expect("resolved").call_id, "c2");
         assert!(bridge.resolve(result("s1", "c1")));
-        assert_eq!(first.await.expect("resolved").call_id, "c1");
+        assert_eq!(first.blocking_recv().expect("resolved").call_id, "c1");
     }
 
     #[test]

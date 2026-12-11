@@ -339,7 +339,7 @@ jobs:
           output-file: sbom-runtime.cdx.json
           upload-artifact: false
       - name: Scan runtime image
-        uses: anchore/scan-action@e1165082ffb1fe366ebaf02d8526e7c4989ea9d2 # v7.4.0
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
         with:
           image: ${{ needs.candidate-images.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ needs.candidate-images.outputs.tree_tag }}
           config: .grype.yaml
@@ -387,7 +387,7 @@ jobs:
           output-file: sbom-runtime.cdx.json
           upload-artifact: false
       - name: Scan runtime image
-        uses: anchore/scan-action@e1165082ffb1fe366ebaf02d8526e7c4989ea9d2 # v7.4.0
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
         with:
           image: discord-ai-agent:ci-runtime
           config: .grype.yaml

@@ -125,7 +125,7 @@ not touch them.
 
 Use this to keep a disk restored from a backup. Finish "Removing the sandbox
 pool" first: until then its deletions are part of every plan. The running host
-must already be on the new disk; for Postgres, the steps are in `Slokh/imp`'s
+must already be on the new disk; for Postgres, the steps are in imp's
 README.
 
 Until this is applied, the nightly backup still copies the old disk, and a

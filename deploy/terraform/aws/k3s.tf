@@ -128,6 +128,9 @@ resource "aws_security_group" "k3s" {
   description = "Outbound-only production K3s host; operator and deployment access use SSM."
   vpc_id      = module.vpc.vpc_id
 
+  # Explicitly none: left out, Terraform keeps whatever rules the group has.
+  ingress = []
+
   egress {
     description = "Application and AWS API HTTPS/DNS egress"
     from_port   = 0

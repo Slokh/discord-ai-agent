@@ -120,3 +120,37 @@ not touch them.
    AWS_PROFILE=production-operator scripts/runProductionCommand.sh \
      'for n in $(k3s kubectl get nodes -l discord-ai-agent.dev/pool=sandbox -o name); do k3s kubectl delete "$n"; k3s kubectl -n kube-system delete secret "${n#node/}.node-password.k3s" --ignore-not-found; done'
    ```
+
+## Replacing a durable disk
+
+Use this to keep a disk restored from a backup. Finish "Removing the sandbox
+pool" first: until then its deletions are part of every plan. The running host
+must already be on the new disk; for Postgres, the steps are in imp's
+README.
+
+Until this is applied, the nightly backup still copies the old disk, and a
+replacement host looks for the old disk and can't attach the new one.
+
+For the Postgres disk, set `postgres_volume_id` in the production tfvars file
+to the new volume ID. For the K3s-state disk, point the state at the new
+volume instead:
+
+```bash
+terraform state rm aws_ebs_volume.k3s_state
+terraform import -var-file=/secure/path/production.tfvars aws_ebs_volume.k3s_state <new-volume>
+```
+
+Then run `terraform plan` with `-out`. It must only:
+
+- replace `aws_backup_selection.production_ebs`;
+- update `aws_iam_role_policy.k3s_runtime` and `aws_launch_template.k3s`; and
+- for Postgres, replace the two `aws_ec2_tag.postgres_*` tags, or for K3s
+  state, update the new volume's tags.
+
+`aws_launch_template.k3s` can also pick up a newer Amazon Linux image, which
+only the next host uses. Reject a plan that replaces or deletes a volume or
+`aws_autoscaling_group.k3s`.
+
+After applying it, put the new ID in `/etc/discord-ai-agent/runtime.env` on the
+running host, which a restart reads. Keep the old disk until the new one has
+been backed up.
